@@ -1,0 +1,6 @@
+.browser-*/
+__pycache__/
+*.pyc
+preview*.png
+assets/*-frames.png
+dist/

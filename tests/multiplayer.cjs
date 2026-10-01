@@ -1,0 +1,63 @@
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function client(player){
+  const version=await(await fetch('http://127.0.0.1:9224/json/version')).json();
+  const browser=new WebSocket(version.webSocketDebuggerUrl);await new Promise(r=>browser.onopen=r);
+  const created=await new Promise(resolve=>{browser.onmessage=e=>resolve(JSON.parse(e.data).result);browser.send(JSON.stringify({id:1,method:'Target.createTarget',params:{url:'about:blank',newWindow:true}}));});browser.close();
+  const pages=await(await fetch('http://127.0.0.1:9224/json')).json();const page=pages.find(p=>p.id===created.targetId);
+  const ws=new WebSocket(page.webSocketDebuggerUrl);await new Promise(r=>ws.addEventListener('open',r,{once:true}));
+  let id=0;const waiting=new Map(),errors=[];
+  ws.onmessage=e=>{const m=JSON.parse(e.data);if(m.id){const p=waiting.get(m.id);waiting.delete(m.id);m.error?p.reject(m.error):p.resolve(m.result);}if(m.method==='Runtime.exceptionThrown')errors.push(m.params.exceptionDetails.text);};
+  const call=(method,params={})=>new Promise((resolve,reject)=>{waiting.set(++id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});
+  const evaluate=async expression=>{const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(r.exceptionDetails.text+': '+expression);return r.result.value;};
+  await call('Runtime.enable');await call('Page.enable');
+  await call('Page.addScriptToEvaluateOnNewDocument',{source:`window.TEST_PLAYER='${player}';\n`+fs.readFileSync(__dirname+'/usion-harness.js','utf8')});
+  await call('Page.navigate',{url:'http://127.0.0.1:4173/dist/usion/index.html'});
+  const c={call,evaluate,ws,errors};await until(c,'typeof spritesReady!=="undefined"&&spritesReady');return c;
+}
+async function until(c,expression,ms=4500){const end=Date.now()+ms;while(Date.now()<end){if(await c.evaluate(expression))return;await sleep(50);}throw Error('Timed out: '+expression);}
+(async()=>{
+  for(const p of await(await fetch('http://127.0.0.1:9224/json')).json())if(p.url.includes('/dist/usion/'))await fetch('http://127.0.0.1:9224/json/close/'+p.id);
+  const host=await client('host'),guest=await client('guest');
+  await host.evaluate("selectedPlayer='sakura';confirmSelection()");await sleep(100);
+  assert.equal(await host.evaluate('mode'),'select','one ready player cannot start');
+  await guest.evaluate("selectedPlayer='itachi';confirmSelection()");
+  await until(host,"mode==='fight'");await until(guest,"mode==='fight'");
+  assert.deepEqual(await guest.evaluate('[player.character,enemy.character]'),['sakura','itachi']);
+  const x=await host.evaluate('enemy.x');await guest.evaluate("press('KeyA')");await sleep(300);await guest.evaluate("keys.delete('KeyA')");
+  assert.ok(await host.evaluate(`enemy.x<${x-20}`),'guest movement runs on host');
+  assert.equal(await guest.evaluate('Net.pending.length'),0,'movement does not pollute action queue');
+  // Put fighters in reach on the authoritative peer, then attack from the guest.
+  await host.evaluate('player.x=500;enemy.x=585;player.hp=100;enemy.cooldown=0;enemy.attack=null;enemy.stun=0');
+  await sleep(100);await guest.evaluate("press('KeyJ')");await sleep(350);
+  assert.ok(await host.evaluate('player.hp<100'),'guest attack damages host fighter');
+  await sleep(150);assert.equal(await guest.evaluate('player.hp'),await host.evaluate('player.hp'),'health synchronized');
+  const hp=await host.evaluate('player.hp');
+  await host.evaluate("testDispatch('Realtime',{player_id:'intruder',action_type:'state',action_data:{player:{hp:0}}})");
+  assert.equal(await host.evaluate('player.hp'),hp,'unregistered sender ignored');
+  await guest.evaluate('testOffline(true)');await sleep(1450);
+  assert.equal(await host.evaluate('Net.suspended'),true,'host suspends on missing peer heartbeat');
+  const t=await host.evaluate('time');await sleep(250);assert.equal(await host.evaluate('time'),t,'timer frozen during disconnect');
+  await guest.evaluate('testOffline(false)');await until(host,'!Net.suspended');await until(guest,'!Net.suspended');
+  await host.evaluate('Usion.game.simulateNetwork({latencyMs:150,lossPct:10})');await guest.evaluate('Usion.game.simulateNetwork({latencyMs:150,lossPct:10})');
+  await guest.evaluate("press('KeyD')");await sleep(600);await guest.evaluate("keys.delete('KeyD')");await sleep(450);
+  assert.ok(await guest.evaluate('Math.abs(enemy.x-'+await host.evaluate('enemy.x')+')<5'),'snapshots recover through delay and dropped packets');
+  await host.evaluate('enemy.hp=0;update(.01)');await until(guest,"mode==='over'");
+  assert.equal(await host.evaluate('testResults.length'),1,'authority reports result once');
+  assert.equal(await guest.evaluate('testResults.length'),0,'guest never reports results');
+  await host.evaluate('finish()');assert.equal(await host.evaluate('testResults.length'),1,'duplicate finish does not duplicate result');
+  await guest.evaluate('Net.rematch()');await until(guest,"mode==='select'");await until(host,"mode==='select'");
+  await host.evaluate("selectedPlayer='lee';confirmSelection()");await guest.evaluate("selectedPlayer='lee';confirmSelection()");
+  await until(guest,"mode==='fight'");assert.deepEqual(await guest.evaluate('[player.character,enemy.character]'),['lee','lee'],'mirror match allowed');
+  const checkpoint=await host.evaluate('Net.snapshot()');
+  await guest.evaluate(`Net.seen=0;player.hp=1;testDispatch('Sync',{game_state:${JSON.stringify(checkpoint)}})`);
+  assert.equal(await guest.evaluate('player.hp'),checkpoint.player.hp,'checkpoint restores authoritative combat state');
+  await host.evaluate(`Net.restore(${JSON.stringify({...checkpoint,player:{...checkpoint.player,hp:1}})})`);
+  assert.equal(await host.evaluate('player.hp'),checkpoint.player.hp,'host rejects stale checkpoint');
+  await host.evaluate("Net.active=false;testDispatch('RoomAssigned',{roomId:'promoted-room'})");
+  assert.equal(await host.evaluate('Net.active && Net.host && mode==="select"'),true,'solo promotion opens character selection');
+  assert.deepEqual(host.errors,[]);assert.deepEqual(guest.errors,[]);
+  console.log('PASS: two browser clients; independent selection; ready gating; guest movement and hits; sender validation; disconnect freeze/recovery; 150ms delay and 10% loss; authority-only results; rematch; mirror match.');
+  await host.call('Page.captureScreenshot').then(r=>fs.writeFileSync(__dirname+'/../preview-multiplayer.png',Buffer.from(r.data,'base64')));
+  host.ws.close();guest.ws.close();
+})().catch(e=>{console.error(e);process.exit(1);});

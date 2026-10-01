@@ -1,0 +1,68 @@
+const { readFileSync } = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const noop = () => {};
+const gradient = { addColorStop: noop };
+const context = new Proxy({}, { get: (_, key) => key.startsWith('create') ? () => gradient : noop, set: () => true });
+const elements = new Map();
+const element = id => { if (!elements.has(id)) elements.set(id, { style: { setProperty: noop }, innerHTML: '', textContent: '', hidden: false, focus: noop, setAttribute: noop, getContext: () => context }); return elements.get(id); };
+class MockImage { set src(value) { this.onload(); } }
+const sandbox = { navigator: {language:'en'}, performance: {now:()=>1000}, Image: MockImage, console, Math, Set, matchMedia: () => ({ matches: true }), requestAnimationFrame: noop, addEventListener: noop, window: {}, document: { querySelector: element, getElementById: element, querySelectorAll: () => [], createElement: element, addEventListener: noop }, assert };
+vm.createContext(sandbox);
+vm.runInContext(readFileSync(__dirname + '/sprites.js', 'utf8'), sandbox);
+for (const file of ['roster.js','usion.js','selection.js','mobile.js']) vm.runInContext(readFileSync(__dirname + '/' + file, 'utf8'), sandbox);
+vm.runInContext(readFileSync(__dirname + '/game.js', 'utf8').replace('if(window.Usion)Usion.init(boot);else boot();',''), sandbox);
+vm.runInContext('spritesReady = true', sandbox);
+vm.runInContext(`
+start();
+assert.equal(mode, 'fight');
+player.x = 400; enemy.x = 490;
+attack(player, 'slash'); updateFighter(player, enemy, .12);
+assert.equal(enemy.hp, 91, 'slash deals damage inside reach');
+updateFighter(player, enemy, .05);
+assert.equal(enemy.hp, 91, 'a single swing only hits once');
+reset(); mode = 'fight'; player.x=400; enemy.x=490; enemy.guard=true;
+hit(player, enemy, attacks.heavy);
+assert.equal(enemy.hp, 97.15, 'front guard reduces damage');
+enemy.hp=100; enemy.face=1; hit(player,enemy,attacks.slash);
+assert.equal(enemy.hp,91,'guard does not block from behind');
+enemy.hp=100; enemy.dash=.1; hit(player,enemy,attacks.heavy);
+assert.equal(enemy.hp,100,'dash grants invulnerability');
+reset(); mode='fight'; player.energy=39; attack(player,'wave');
+assert.equal(player.attack,null,'wave requires enough spirit');
+player.energy=60; attack(player,'wave'); updateFighter(player,enemy,.23);
+assert.equal(waves.length,1,'wave spawns'); assert.ok(player.energy<21,'wave consumes 40 spirit');
+reset(); mode='fight'; jump(player); updateFighter(player,enemy,.05);
+assert.ok(player.y<floor,'jump rises');
+for(let i=0;i<120;i++)updateFighter(player,enemy,1/60);
+assert.equal(player.y,floor,'jump lands');
+reset(); mode='fight'; pause(); const remaining=time; update(1);
+assert.equal(time,remaining,'paused timer stays fixed'); pause(); assert.equal(mode,'fight');
+time=.01; player.hp=80; enemy.hp=20; update(.02);
+assert.equal(mode,'over','timeout ends match'); assert.equal(document.getElementById('match-state').textContent,'NARUTO WINS');
+start(); assert.equal(player.hp,100); assert.equal(time,90); assert.equal(waves.length,0);
+player.hp=0; update(.01); assert.equal(mode,'over','knockout ends match');
+assert.equal(document.getElementById('match-state').textContent,'SASUKE WINS');
+start(); for(let i=0;i<1800 && mode==='fight';i++)update(1/60);
+assert.ok(player.hp<100,'AI closes distance and attacks');
+assert.ok(Number.isFinite(enemy.x) && enemy.x>=55 && enemy.x<=1145,'AI stays in arena');
+assert.equal(spritePose(player).name,'naruto');
+assert.equal(spritePose(enemy).name,'sasuke');
+reset(); mode='fight'; player.attack={type:'slash',t:.12}; assert.equal(spritePose(player).index,2,'Naruto impact pose matches hit timing');
+enemy.attack={type:'slash',t:.12}; assert.equal(spritePose(enemy).index,1,'Sasuke impact pose matches hit timing');
+for(const id of Object.keys(ROSTER)){selectedPlayer=id;reset();mode='fight';player.x=400;enemy.x=480;attack(player,'heavy');updateFighter(player,enemy,.34);assert.equal(enemy.hp,100-ROSTER[id].heavy,id+' heavy damage');reset();mode='fight';player.x=400;enemy.x=580;attack(player,'wave');updateFighter(player,enemy,.23);if(['rush','impact'].includes(ROSTER[id].kind))assert.equal(enemy.hp,100-ROSTER[id].special,id+' close special');else assert.equal(waves.length,1,id+' projectile special');}
+for (const direction of [-1,1]) {
+  reset(); mode='fight'; player.x=600-direction*150; enemy.x=600; player.face=-direction; enemy.face=-direction; enemy.guard=true;
+  hit(player,enemy,attacks.wave,direction);
+  assert.equal(enemy.hp,97.6,'projectile blocks by travel direction after caster turns');
+  assert.equal(enemy.x,600+direction*7,'knockback follows projectile direction');
+  const effect=particles.find(p=>p.kind==='guard');
+  assert.equal(effect.direction,direction,'impact retains incoming direction');
+  assert.equal(effect.x,600-direction*25,'impact originates on incoming side');
+  reset(); mode='fight'; player.x=600; enemy.x=600+direction*5; player.face=-direction;
+  updateFighter(player,enemy,.01);assert.equal(player.face,-direction,'overlap does not flip facing');
+  enemy.x=600+direction*100;player.stun=.2;updateFighter(player,enemy,.01);assert.equal(player.face,-direction,'hurt pose does not flip');
+  player.stun=0;updateFighter(player,enemy,.01);assert.equal(player.face,direction,'idle turns toward separated opponent');
+}
+console.log('PASS: combat, six fighters, projectile direction, directional impacts, stable facing.');
+`, sandbox);

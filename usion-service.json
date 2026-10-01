@@ -1,0 +1,8 @@
+{
+  "name": "Shinobi / Afterlight",
+  "description": "Six-character Naruto fan duel with touch controls, CPU practice, and two-player character selection.",
+  "service_type": "game",
+  "tags": ["game", "multiplayer"],
+  "max_players": 2,
+  "realtime": { "connection_mode": "platform" }
+}
